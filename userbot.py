@@ -25,7 +25,8 @@ from urllib.parse import parse_qs
 import qrcode
 import qrcode.image.svg
 from telethon import TelegramClient, events, utils
-from telethon.errors import PasswordHashInvalidError, SessionPasswordNeededError
+from telethon.errors import (FloodWaitError, PasswordHashInvalidError, PhoneCodeExpiredError,
+                             PhoneCodeInvalidError, PhoneNumberInvalidError, SessionPasswordNeededError)
 from telethon.sessions import StringSession
 from telethon.tl.types import MessageMediaWebPage
 
@@ -237,11 +238,12 @@ async def on_delete(event):
 
 
 # --------------------------------------------------------------------------- #
-# Login with QR code (only when there is no valid SESSION_STRING)
+# Login (only when there is no valid SESSION_STRING): QR code or phone + code
 # --------------------------------------------------------------------------- #
 LOGIN_KEY = secrets.token_urlsafe(16)
-login = {"state": "starting", "qr_url": None, "error": "", "password_event": asyncio.Event(),
-         "password": None, "session": None}
+LOGGED_IN = asyncio.Event()
+login = {"state": "starting", "qr_url": None, "error": "", "session": None,
+         "phone": None, "phone_hash": None, "qr_task": None}
 
 
 async def on_logged_in():
@@ -251,8 +253,19 @@ async def on_logged_in():
     log.info("Logged in as %s. Watching for deleted and edited messages.", utils.get_display_name(me))
 
 
+async def finish_login():
+    if login["state"] == "done":
+        return
+    login["session"] = client.session.save()
+    login["state"] = "done"
+    login["error"] = ""
+    await on_logged_in()
+    LOGGED_IN.set()
+    log.info("Login finished. Copy the session string from the login page into SESSION_STRING on Render.")
+
+
 async def qr_login_flow():
-    while True:
+    try:
         qr = await client.qr_login()
         while True:
             login["state"], login["qr_url"] = "qr", qr.url
@@ -261,56 +274,102 @@ async def qr_login_flow():
                 break
             except asyncio.TimeoutError:
                 await qr.recreate()
-            except SessionPasswordNeededError:
-                login["state"] = "password"
-                while True:
-                    login["password_event"].clear()
-                    await login["password_event"].wait()
-                    try:
-                        await client.sign_in(password=login["password"])
-                        login["password"] = None
-                        break
-                    except PasswordHashInvalidError:
-                        login["password"] = None
-                        login["error"] = "Wrong password, try again."
-                break
-        if await client.is_user_authorized():
-            break
-    login["session"] = client.session.save()
-    login["state"] = "done"
-    await on_logged_in()
-    log.info("Login finished. Copy the session string from the login page into SESSION_STRING on Render.")
+        await finish_login()
+    except SessionPasswordNeededError:
+        login["state"] = "password"
+    except asyncio.CancelledError:
+        raise
+    except Exception as e:
+        log.warning("QR login failed: %r", e)
+        login["error"] = "QR login didn't work. Use your phone number instead."
+        login["state"] = "phone"
+
+
+def stop_qr():
+    t = login.get("qr_task")
+    if t and not t.done():
+        t.cancel()
+
+
+async def handle_login_post(form):
+    action = form.get("action", [""])[0]
+    try:
+        if action == "phone":
+            phone = form.get("phone", [""])[0].replace(" ", "")
+            if not phone:
+                return
+            stop_qr()
+            sent = await client.send_code_request(phone)
+            login.update(phone=phone, phone_hash=sent.phone_code_hash, state="code", error="")
+        elif action == "code" and login["state"] == "code":
+            code = form.get("code", [""])[0].replace(" ", "")
+            await client.sign_in(login["phone"], code, phone_code_hash=login["phone_hash"])
+            await finish_login()
+        elif action == "password" and login["state"] == "password":
+            await client.sign_in(password=form.get("password", [""])[0])
+            await finish_login()
+    except SessionPasswordNeededError:
+        login.update(state="password", error="")
+    except PhoneCodeInvalidError:
+        login["error"] = "That code is wrong. Try again."
+    except PhoneCodeExpiredError:
+        login.update(state="phone", error="That code expired. Enter your number again to get a new one.")
+    except PasswordHashInvalidError:
+        login["error"] = "Wrong password. Try again."
+    except PhoneNumberInvalidError:
+        login["error"] = "That phone number isn't valid. Include the country code, like +251912345678."
+    except FloodWaitError as e:
+        login["error"] = f"Telegram says to wait {e.seconds} seconds before trying again."
+    except Exception as e:
+        log.warning("Login error: %r", e)
+        login["error"] = f"Telegram error: {e}"
 
 
 # --------------------------------------------------------------------------- #
 # Tiny web server (Render needs an open port; also serves the login page)
 # --------------------------------------------------------------------------- #
 PAGE = """<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Telegram logger</title>{refresh}<style>body{{font-family:system-ui,sans-serif;max-width:560px;margin:40px auto;padding:0 16px;line-height:1.5;color:#111;background:#fff}}
-.qr{{background:#fff;padding:16px;width:280px;height:280px}}textarea{{width:100%;height:120px;font-family:monospace}}
-input,button{{font-size:16px;padding:8px}}.err{{color:#b00}}</style></head><body>{body}</body></html>"""
+<title>Telegram logger</title><style>body{{font-family:system-ui,sans-serif;max-width:560px;margin:40px auto;padding:0 16px;line-height:1.5;color:#111;background:#fff}}
+.qr svg{{width:300px;height:300px}}.qr{{background:#fff;padding:16px;display:inline-block}}textarea{{width:100%;height:120px;font-family:monospace}}
+input,button{{font-size:18px;padding:8px}}.err{{color:#b00;font-weight:600}}hr{{margin:28px 0}}</style></head><body>{body}{script}</body></html>"""
+
+# Reload the QR page every 5 s so the code stays fresh, unless the user is typing.
+AUTO_RELOAD = """<script>setInterval(function(){var i=document.querySelector('input[name=phone]');
+if(!i||(!i.value&&document.activeElement!==i))location.replace(location.pathname)},5000)</script>"""
 
 
-def page(body, refresh=False):
-    return PAGE.format(body=body, refresh='<meta http-equiv="refresh" content="4">' if refresh else "")
+def page(body, reload=False):
+    return PAGE.format(body=body, script=AUTO_RELOAD if reload else "")
+
+
+def form(action, label, name, kind="text", placeholder=""):
+    return (f'<form method="post"><input type="hidden" name="action" value="{action}">'
+            f'<p>{label}</p><input type="{kind}" name="{name}" placeholder="{placeholder}" autocomplete="off" required> '
+            '<button>Continue</button></form>')
 
 
 def login_page():
     s = login["state"]
+    err = f'<p class="err">{esc(login["error"])}</p>' if login["error"] else ""
+    phone_form = form("phone", "Enter your phone number with country code. Telegram will send a login "
+                      "code to your Telegram app (on your PC or phone).", "phone", "tel", "+251912345678")
     if s == "qr" and login["qr_url"]:
         svg = qrcode.make(login["qr_url"], image_factory=qrcode.image.svg.SvgPathImage).to_string(encoding="unicode")
         return page(
-            "<h2>Log in with Telegram</h2><ol><li>Open Telegram on your phone.</li>"
-            "<li>Go to <b>Settings → Devices → Link Desktop Device</b>.</li>"
-            "<li>Scan this code.</li></ol>"
-            f'<div class="qr">{svg}</div><p><small>The code refreshes by itself.</small></p>',
-            refresh=True)
+            f"<h2>Log in to Telegram</h2>{err}<h3>Option 1: phone number</h3>{phone_form}<hr>"
+            "<h3>Option 2: QR code</h3><p>On your phone: Telegram → <b>Settings → Devices → Link Desktop Device</b>, "
+            f'then scan this.</p><div class="qr">{svg}</div>', reload=True)
+    if s == "phone":
+        return page(f"<h2>Log in to Telegram</h2>{err}{phone_form}")
+    if s == "code":
+        return page(f"<h2>Enter the code</h2>{err}<p>Telegram sent a login code to {esc(login['phone'])}. "
+                    "Look for a message from <b>Telegram</b> in your Telegram app.</p>"
+                    + form("code", "Login code:", "code", "text", "12345")
+                    + '<p><a href="?restart=1">Use a different number</a></p>')
     if s == "password":
-        err = f'<p class="err">{esc(login["error"])}</p>' if login["error"] else ""
-        return page(
-            "<h2>Two-step verification</h2><p>Your account has a cloud password. Enter it to finish logging in.</p>"
-            f'{err}<form method="post"><input type="password" name="password" autofocus required> '
-            "<button>Log in</button></form>")
+        return page(f"<h2>Two-step verification</h2>{err}"
+                    + form("password", "Your account has a cloud password. Enter it to finish logging in.",
+                           "password", "password"))
     if s == "done":
         return page(
             "<h2>✅ Logged in</h2><p>The logger is running now. To stay logged in after Render restarts, "
@@ -320,7 +379,7 @@ def login_page():
             "If it ever leaks, end the session in Telegram under Settings → Devices.</p>")
     if s == "authorized":
         return page("<h2>✅ Already logged in</h2><p>The logger is running.</p>")
-    return page("<p>Starting…</p>", refresh=True)
+    return page(f"{err}<p>Starting…</p>", reload=True)
 
 
 async def handle_http(reader, writer):
@@ -335,25 +394,23 @@ async def handle_http(reader, writer):
             body = await reader.readexactly(n)
 
         status, html_out = "200 OK", page("<p>Running.</p>")
-        if path.split("?")[0] == f"/login/{LOGIN_KEY}":
-            if method == "POST" and login["state"] == "password":
-                pw = parse_qs(body.decode("utf-8")).get("password", [""])[0]
-                if pw:
-                    login["error"] = ""
-                    login["password"] = pw
-                    login["password_event"].set()
-                    await asyncio.sleep(2)
+        route, _, query = path.partition("?")
+        if route == f"/login/{LOGIN_KEY}":
+            if method == "POST" and login["state"] != "done":
+                await handle_login_post(parse_qs(body.decode("utf-8")))
+            elif "restart=1" in query and login["state"] == "code":
+                login.update(state="phone", error="")
             html_out = login_page()
-        elif path.startswith("/login/"):
-            status, html_out = "404 Not Found", page("<p>Not found.</p>")
+        elif route.startswith("/login/"):
+            status, html_out = "404 Not Found", page("<p>This login link is old. Check the Render logs for the new one.</p>")
 
         data = html_out.encode("utf-8")
         writer.write(
             f"HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {len(data)}\r\n"
             "Cache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n\r\n".encode() + data)
         await writer.drain()
-    except Exception:
-        pass
+    except Exception as e:
+        log.debug("HTTP error: %r", e)
     finally:
         writer.close()
 
@@ -405,7 +462,8 @@ async def main():
         log.info("NOT LOGGED IN. Open this private link to log in:")
         log.info("%s/login/%s", PUBLIC_URL, LOGIN_KEY)
         log.info("=" * 60)
-        await qr_login_flow()  # wait here until you log in on the web page
+        login["qr_task"] = asyncio.create_task(qr_login_flow())
+        await LOGGED_IN.wait()  # wait here until you log in on the web page
 
     async with server:
         await client.run_until_disconnected()
