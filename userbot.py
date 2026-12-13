@@ -405,7 +405,7 @@ async def main():
         log.info("NOT LOGGED IN. Open this private link to log in:")
         log.info("%s/login/%s", PUBLIC_URL, LOGIN_KEY)
         log.info("=" * 60)
-        asyncio.create_task(qr_login_flow())
+        await qr_login_flow()  # wait here until you log in on the web page
 
     async with server:
         await client.run_until_disconnected()
